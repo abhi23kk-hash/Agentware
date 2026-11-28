@@ -41,6 +41,16 @@ The local fake-payment service runs separately on port 8788:
 cosigner sandbox-serve --host 127.0.0.1 --port 8788
 ```
 
+Run the frontend from a second terminal:
+
+```powershell
+cd frontend
+npm.cmd install
+npm.cmd run dev -- --port 5173
+```
+
+Open `http://127.0.0.1:5173/` and enter the owner token. The dashboard calls the API at `http://127.0.0.1:8787` by default. To use another API URL, add `?api=http://127.0.0.1:8787` or set the `cosigner_api` browser local-storage value.
+
 Payment APIs and commands support fake money only. Approval consumption does not itself execute a payment. See [docs/API.md](docs/API.md) for route contracts and examples.
 
 ## Tests and trap harness
@@ -51,7 +61,7 @@ python scripts/run_trap_harness.py
 python scripts/run_trap_harness.py --output "$env:TEMP\cosigner-traps.jsonl"
 ```
 
-`scripts/verify_fresh_clone.ps1` creates a clean source snapshot and isolated Python 3.13 environment, installs the package, runs the test suite, and probes the API health route.
+`scripts/verify_fresh_clone.ps1` creates a clean source snapshot and isolated Python 3.13 environment, installs the package, runs the test suite, and probes the API health route. Build the frontend with `npm.cmd run build` from `frontend/`.
 
 ## Scope and known unavailable features
 

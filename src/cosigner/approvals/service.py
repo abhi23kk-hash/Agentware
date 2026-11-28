@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 
 from pydantic import BaseModel, ConfigDict
@@ -39,7 +40,8 @@ class ApprovalService:
         self.audit = audit
         self.auth = OwnerAuthenticator(conn, audit)
 
-    def create(self, bill_id: str, owner_token: str, *, expires_in_seconds: int = 900) -> ApprovalGrant:
+    def create(self, bill_id: str, owner_token: str, *, expires_in_seconds: int = 900,
+               in_transaction: bool = False) -> ApprovalGrant:
         if not 60 <= expires_in_seconds <= 86_400:
             raise ValueError("approval lifetime must be between 60 seconds and 24 hours")
         owner = self.auth.authenticate(owner_token)
@@ -47,7 +49,7 @@ class ApprovalService:
         now = _format_utc(now_dt)
         expires_at = _format_utc(now_dt + timedelta(seconds=expires_in_seconds))
         approval_id = uuid.uuid4().hex
-        with transaction(self.conn):
+        with (nullcontext() if in_transaction else transaction(self.conn)):
             row = self._bill_snapshot(bill_id)
             if row is None:
                 raise ApprovalError("bill does not exist")

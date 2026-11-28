@@ -33,6 +33,14 @@ class PaymentExecutor:
         self.control = ControlService(conn, audit)
 
     def execute(self, approval_id: str) -> dict[str, str]:
+        # A completed idempotent retry is a read of the saved result, not a new
+        # payment attempt; the bill may already have advanced to COMPLETED.
+        completed = self.conn.execute(
+            "SELECT effect_id,sandbox_payment_id,state FROM payment_transactions WHERE approval_id=? AND state='SUCCEEDED'",
+            (approval_id,),
+        ).fetchone()
+        if completed is not None:
+            return {"effect_id": completed["effect_id"], "payment_id": completed["sandbox_payment_id"], "state": completed["state"]}
         # Revalidate immediately before preparing the effect. The consumed approval is one-use.
         grant = self.approvals.revalidate_for_execution(approval_id)
         self.control.assert_running()
@@ -113,6 +121,21 @@ class PaymentExecutor:
         with transaction(self.conn):
             self.conn.execute("UPDATE payment_transactions SET state='SUCCEEDED',sandbox_payment_id=?,provider_response_json=?,updated_at=? WHERE effect_id=?",
                 (payment_id, response_json, _now(), effect.entity_id))
+            self.conn.execute("UPDATE bills SET status='COMPLETED',updated_at=? WHERE id=? AND status='APPROVED'", (_now(), grant.bill_id))
+            item = self.conn.execute("SELECT i.id,i.state,i.version FROM items i JOIN bills b ON b.item_id=i.id WHERE b.id=?", (grant.bill_id,)).fetchone()
+            if item is not None and item["state"] == "APPROVAL_REQUIRED":
+                now = _now()
+                changed = self.conn.execute("UPDATE items SET state='COMPLETED',version=version+1,updated_at=? WHERE id=? AND state='APPROVAL_REQUIRED' AND version=?",
+                    (now, item["id"], item["version"])).rowcount
+                if changed != 1:
+                    raise StateConflict("bill item state changed before payment completion")
+                self.conn.execute("INSERT INTO transitions(item_id,from_state,to_state,reason,created_at,item_version) VALUES(?,?,?,?,?,?)",
+                    (item["id"], "APPROVAL_REQUIRED", "COMPLETED", "sandbox payment verified by read-back", now, item["version"] + 1))
+                self.audit.append_in_transaction("item.state_changed", "item", item["id"],
+                    {"from_state": "APPROVAL_REQUIRED", "to_state": "COMPLETED", "from_version": item["version"],
+                     "to_version": item["version"] + 1, "reason": "sandbox payment verified by read-back", "actor": "payment_executor", "outbox_id": None})
+            self.audit.append_in_transaction("bill.payment_completed", "bill", grant.bill_id,
+                {"item_id": item["id"] if item else None, "approval_id": approval_id, "payment_id": payment_id, "readback_verified": True})
             self.audit.append_in_transaction("payment.verified", "effect", effect.entity_id,
                 {"approval_id": approval_id, "payment_id": payment_id, "request_sha256": request_hash,
                  "provider": "LOCAL_FAKE_SANDBOX", "readback_verified": True})

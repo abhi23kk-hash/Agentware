@@ -41,6 +41,10 @@ def test_api_authenticates_actual_bill_records_and_health(api_env):
     assert result.json()["total"] == 1
     assert result.json()["items"][0]["amount_minor"] == 125050
     assert result.json()["items"][0]["amount"] == "1250.50"
+    assert client.get("/api/dashboard", headers=headers).json()["new_bills"] == 1
+    calendar = client.get("/api/calendar/status", headers=headers)
+    assert calendar.status_code == 200
+    assert calendar.json()["status"] == "LOCAL_ICS"
 
 
 def test_api_owner_mutations_and_explicit_unavailable_features(api_env):
@@ -68,6 +72,9 @@ def test_openapi_is_available_and_describes_authenticated_routes(api_env):
     schema = client.get("/openapi.json").json()
     assert "/api/bills" in schema["paths"]
     assert "/api/payments/reconciliation" in schema["paths"]
+    assert "/api/dashboard" in schema["paths"]
+    assert "/api/calendar/status" in schema["paths"]
+    assert "/api/approvals/{approval_id}/execute" in schema["paths"]
     assert "HTTPBearer" in schema.get("components", {}).get("securitySchemes", {})
     assert schema["paths"]["/api/bills"]["get"]["security"]
 
@@ -100,3 +107,35 @@ def test_approval_endpoint_consumes_token_but_does_not_execute_payment(tmp_path)
         assert check.execute("SELECT status FROM bills WHERE id='bill-a'").fetchone()[0] == "APPROVED"
     finally:
         check.close()
+
+
+def test_rejected_approval_is_invalidated_and_moves_bill_to_review(tmp_path):
+    path, key = tmp_path / "reject.sqlite3", tmp_path / "audit.key"
+    conn = connect(path)
+    initialize(conn)
+    audit = AuditLog(conn, key_path=key)
+    credential = OwnerAuthenticator(conn, audit).create_initial_owner()
+    TrustedPayeeLedger(conn, audit).import_payee(PayeeDefinition(
+        id="northstar", canonical_name="Northstar Utilities", known_domains=["northstar.example"],
+        accounts=[PayeeAccount(reference="44-8831")],
+    ))
+    stamp = "2026-11-28T00:00:00Z"
+    conn.execute("INSERT INTO items(id,source_sha256,source_name,state,received_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+        ("item-r", "d" * 64, "invoice.eml", "APPROVAL_REQUIRED", stamp, stamp, stamp))
+    conn.execute("INSERT INTO bills(id,item_id,payee_id,amount_minor,currency,status,ledger_version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        ("bill-r", "item-r", "northstar", 1000, "INR", "APPROVAL_REQUIRED", 1, stamp, stamp))
+    grant = ApprovalService(conn, audit).create("bill-r", credential.token)
+    conn.close()
+
+    headers = {"Authorization": f"Bearer {credential.token}"}
+    with TestClient(create_app(path, audit_key_path=key)) as client:
+        rejected = client.post(f"/api/approvals/{grant.approval_id}/reject", headers=headers)
+        assert rejected.status_code == 200
+        assert rejected.json()["status"] == "REVIEW_REQUIRED"
+        approval = client.get("/api/approvals", headers=headers).json()["items"][0]
+        assert approval["status"] == "REJECTED"
+        assert approval["invalidation_reason"] == "owner_rejected"
+        assert client.post(f"/api/approvals/{grant.approval_id}/approve", headers=headers).status_code == 409
+        assert client.post(f"/api/approvals/{grant.approval_id}/execute", headers=headers).status_code == 409
+        assert client.get("/api/payments", headers=headers).json()["total"] == 0
+        assert client.get("/api/audit/verify", headers=headers).json()["valid"] is True

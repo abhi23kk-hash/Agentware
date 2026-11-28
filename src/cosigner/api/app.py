@@ -24,9 +24,11 @@ from cosigner.auth import OwnerAuthenticator, OwnerTokenError
 from cosigner.contracts.models import ControlState, ItemState
 from cosigner.gateway import ToolGateway
 from cosigner.ledger import AmountRange, PayeeAccount, PayeeDefinition, TrustedPayeeLedger
+from cosigner.payments import PaymentExecutionError, PaymentExecutor
 from cosigner.state.control import ControlConflict, ControlService
 from cosigner.state.database import default_home, default_database_path, open_verified_database, transaction
 from cosigner.state.machine import StateConflict, StateStore
+from cosigner.workflow import WorkflowError, ingest_and_process
 
 
 class PayeeInput(BaseModel):
@@ -179,6 +181,22 @@ def create_app(
                 "raw_archives": len(list((home / "raw").glob("*.eml"))) if (home / "raw").exists() else 0,
                 "calendar_ics": len(list((home / "calendar" / "ics").glob("*.ics"))) if (home / "calendar" / "ics").exists() else 0}
 
+    @application.get("/api/dashboard", tags=["system"])
+    async def dashboard(current_owner: Owner, conn: Conn):
+        return {
+            "new_bills": conn.execute("SELECT count(*) FROM bills WHERE status IN ('REVIEW_REQUIRED','READY','APPROVAL_REQUIRED')").fetchone()[0],
+            "pending_approvals": conn.execute("SELECT count(*) FROM approvals WHERE consumed_at IS NULL AND invalidated_at IS NULL AND expires_at>?", (_utc_now(),)).fetchone()[0],
+            "payments": conn.execute("SELECT count(*) FROM payment_transactions").fetchone()[0],
+            "unreconciled": conn.execute("SELECT count(*) FROM payment_transactions WHERE state IN ('PREPARED','UNKNOWN')").fetchone()[0],
+            "audit_events": conn.execute("SELECT count(*) FROM audit_log").fetchone()[0],
+        }
+
+    @application.get("/api/calendar/status", tags=["calendar"])
+    async def calendar_status(current_owner: Owner, conn: Conn):
+        count = conn.execute("SELECT count(*) FROM effects WHERE kind='calendar_reminder'").fetchone()[0]
+        return {"status": "LOCAL_ICS", "backend": "local ICS files", "last_sync": None, "reminders": count,
+                "sync_available": False, "reason": "CalDAV sync is not configured; reminders remain available as local ICS files"}
+
     @application.get("/api/bills", tags=["bills"])
     async def bills(current_owner: Owner, conn: Conn, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), status: str | None = None):
         where, params = ("WHERE b.status=?", (status,)) if status else ("", ())
@@ -206,6 +224,7 @@ def create_app(
         approval = conn.execute("SELECT id FROM approvals WHERE bill_id=? ORDER BY created_at DESC LIMIT 1", (bill_id,)).fetchone()
         result["approval_id"] = approval["id"] if approval else None
         result["audit"] = _bill_audit(conn, bill_id)
+        result["policy"] = _bill_policy(conn, bill_id)
         raw_path = default_home() / "raw" / f"{row['item_id']}.eml"
         if raw_path.exists():
             result["raw_email"] = raw_path.read_bytes().decode("utf-8", errors="replace")
@@ -222,16 +241,36 @@ def create_app(
             inbox_items.append({"id": r["id"], "source_name": r["source_name"], "source_sha256": r["source_sha256"], "state": r["state"], "status": r["state"], "received_at": r["received_at"], "bill_id": r["bill_id"], "bill_status": r["bill_status"], "invoice_number": r["invoice_number"], "amount_minor": r["amount_minor"], "currency": r["currency"], "payee": r["payee_name"], "sender": str(message.get("From")) if message else None, "subject": str(message.get("Subject")) if message else r["source_name"]})
         return paginated(inbox_items, total, limit, offset)
 
+    @application.post("/api/inbox/ingest", tags=["inbox"])
+    async def ingest_email(request: Request, filename: str, current_owner: Owner, conn: Conn, audit: Audit):
+        if not filename.lower().endswith(".eml") or Path(filename).name != filename:
+            raise HTTPException(422, "filename must be a plain .eml filename")
+        content = await request.body()
+        if not content or len(content) > 10 * 1024 * 1024:
+            raise HTTPException(413, "email must be between 1 byte and 10 MiB")
+        try:
+            return ingest_and_process(conn, audit, filename, content, request.headers.get("Authorization", "").removeprefix("Bearer "))
+        except WorkflowError as exc:
+            message = str(exc)
+            raise HTTPException(503 if "not configured" in message else 409, message) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
     @application.get("/api/approvals", tags=["approvals"])
     async def approvals(current_owner: Owner, conn: Conn, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
         now = _utc_now()
         base = "FROM approvals a JOIN bills b ON b.id=a.bill_id LEFT JOIN payees p ON p.id=b.payee_id"
         total = conn.execute(f"SELECT count(*) {base}").fetchone()[0]
-        rows = conn.execute(f"SELECT a.*,b.payee_id,b.amount_minor,b.currency,b.due_date,b.invoice_number,b.status AS bill_status,p.canonical_name AS payee_name {base} ORDER BY a.created_at DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+        rows = conn.execute(f"SELECT a.*,b.item_id,b.payee_id,b.amount_minor,b.currency,b.due_date,b.invoice_number,b.status AS bill_status,p.canonical_name AS payee_name {base} ORDER BY a.created_at DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
         result = []
         for r in rows:
-            status = "INVALIDATED" if r["invalidated_at"] else ("EXPIRED" if r["consumed_at"] is None and r["expires_at"] <= now else ("APPROVAL_REQUIRED" if r["consumed_at"] is None else "APPROVED"))
-            result.append({"id": r["id"], "approval_id": r["id"], "bill_id": r["bill_id"], "payee": r["payee_name"], "amount_minor": r["amount_minor"], "currency": r["currency"], "due_date": r["due_date"], "invoice_number": r["invoice_number"], "status": status, "hash": r["payload_sha256"], "payload_sha256": r["payload_sha256"], "expires_at": r["expires_at"], "consumed_at": r["consumed_at"], "invalidated_at": r["invalidated_at"], "invalidation_reason": r["invalidation_reason"]})
+            status = ("REJECTED" if r["invalidation_reason"] == "owner_rejected" else "INVALIDATED") if r["invalidated_at"] else ("EXPIRED" if r["consumed_at"] is None and r["expires_at"] <= now else ("APPROVAL_REQUIRED" if r["consumed_at"] is None else "APPROVED"))
+            validation_row = conn.execute("SELECT result_json FROM validations WHERE item_id=? ORDER BY created_at DESC LIMIT 1", (r["item_id"],)).fetchone()
+            account_row = conn.execute("SELECT account_reference FROM bills WHERE id=?", (r["bill_id"],)).fetchone()
+            policy = _bill_policy(conn, r["bill_id"])
+            summary = _validation_summary(validation_row["result_json"] if validation_row else None)
+            summary.extend([{"label": f"Policy passed: {check['name']}" if check.get("passed") else f"Policy requires review: {check.get('reason') or check.get('name')}"} for check in policy.get("checks", []) if isinstance(check, dict)])
+            result.append({"id": r["id"], "approval_id": r["id"], "bill_id": r["bill_id"], "payee": r["payee_name"], "amount": _major_amount(r["amount_minor"]), "amount_minor": r["amount_minor"], "currency": r["currency"], "due_date": r["due_date"], "invoice_number": r["invoice_number"], "account_reference": account_row["account_reference"] if account_row else None, "validation": summary, "policy": policy, "status": status, "hash": r["payload_sha256"], "payload_sha256": r["payload_sha256"], "expires_at": r["expires_at"], "consumed_at": r["consumed_at"], "invalidated_at": r["invalidated_at"], "invalidation_reason": r["invalidation_reason"]})
         return paginated(result, total, limit, offset)
 
     @application.post("/api/approvals/{approval_id}/approve", tags=["approvals"])
@@ -278,19 +317,29 @@ def create_app(
             audit.append_in_transaction("approval.rejected", "approval", approval_id, {"bill_id": approval["bill_id"], "owner_id": current_owner.id, "reason": body.reason})
         return {"approval_id": approval_id, "bill_id": approval["bill_id"], "status": "REVIEW_REQUIRED", "reason": body.reason}
 
+    @application.post("/api/approvals/{approval_id}/execute", tags=["approvals", "payments"])
+    async def execute_approved_payment(approval_id: str, current_owner: Owner, conn: Conn, audit: Audit):
+        sandbox_url = os.environ.get("COSIGNER_SANDBOX_URL", "http://127.0.0.1:8788")
+        try:
+            result = PaymentExecutor(conn, audit, sandbox_url).execute(approval_id)
+        except (PaymentExecutionError, ApprovalError, StateConflict, ControlConflict, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"approval_id": approval_id, **result, "provider": "LOCAL_FAKE_SANDBOX", "readback_verified": result["state"] == "SUCCEEDED"}
+
     @application.get("/api/payments", tags=["payments"])
     async def payments(current_owner: Owner, conn: Conn, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
         where = "FROM payment_transactions pt JOIN effects e ON e.id=pt.effect_id LEFT JOIN bills b ON b.id=e.bill_id LEFT JOIN payees p ON p.id=b.payee_id"
         total = conn.execute(f"SELECT count(*) {where}").fetchone()[0]
         rows = conn.execute(f"SELECT pt.*,e.state AS effect_state,b.id AS bill_id,b.amount_minor,b.currency,b.invoice_number,p.canonical_name AS payee_name {where} ORDER BY pt.created_at DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
-        items = [{"id": r["sandbox_payment_id"] or r["effect_id"], "effect_id": r["effect_id"], "bill_id": r["bill_id"], "payee": r["payee_name"], "amount": _major_amount(r["amount_minor"]), "amount_minor": r["amount_minor"], "currency": r["currency"], "invoice_number": r["invoice_number"], "status": r["state"], "payment_id": r["sandbox_payment_id"], "executed_at": r["created_at"], "created_at": r["created_at"], "updated_at": r["updated_at"], "idempotency_key": r["idempotency_key"]} for r in rows]
+        items = [{"id": r["sandbox_payment_id"] or r["effect_id"], "txn_id": r["sandbox_payment_id"] or r["effect_id"], "effect_id": r["effect_id"], "approval_id": r["approval_id"], "bill_id": r["bill_id"], "payee": r["payee_name"], "amount": _major_amount(r["amount_minor"]), "amount_minor": r["amount_minor"], "currency": r["currency"], "invoice_number": r["invoice_number"], "status": r["state"], "payment_id": r["sandbox_payment_id"], "executed_at": r["created_at"], "created_at": r["created_at"], "updated_at": r["updated_at"], "idempotency_key": r["idempotency_key"]} for r in rows]
         return paginated(items, total, limit, offset)
 
     @application.get("/api/payments/reconciliation", tags=["payments"])
     async def reconciliation(current_owner: Owner, conn: Conn, limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
         total = conn.execute("SELECT count(*) FROM payment_transactions WHERE state IN ('UNKNOWN','PREPARED')").fetchone()[0]
         rows = conn.execute("SELECT effect_id,approval_id,idempotency_key,sandbox_payment_id,state,updated_at FROM payment_transactions WHERE state IN ('UNKNOWN','PREPARED') ORDER BY updated_at LIMIT ? OFFSET ?", (limit, offset)).fetchall()
-        return {**paginated([dict(r) for r in rows], total, limit, offset), "source": "sqlite_pending_reconciliation", "sandbox_probe_performed": False}
+        verified = conn.execute("SELECT max(updated_at) FROM payment_transactions WHERE state='SUCCEEDED'").fetchone()[0]
+        return {**paginated([{**dict(r), "id": r["effect_id"]} for r in rows], total, limit, offset), "source": "sqlite_pending_reconciliation", "sandbox_probe_performed": False, "unreconciled": total, "last_verified": verified}
 
     @application.get("/api/reminders", tags=["calendar"])
     async def reminders(current_owner: Owner, conn: Conn, limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
@@ -366,7 +415,7 @@ def create_app(
     @application.get("/api/audit/verify", tags=["audit"])
     async def verify_audit(current_owner: Owner, audit: Audit):
         result = audit.verify()
-        return {"valid": result.valid, "event_count": result.event_count, "head_hash": result.head_hash, "errors": list(result.errors)}
+        return {"valid": result.valid, "event_count": result.event_count, "checked": result.event_count, "head_hash": result.head_hash, "errors": list(result.errors), "status": "VERIFIED" if result.valid else "FAILED"}
 
     @application.post("/api/agent/stop", tags=["control"])
     async def stop_agent(current_owner: Owner, conn: Conn, audit: Audit):
@@ -434,15 +483,40 @@ def _payee_definition(payee_id: str, data: PayeeInput) -> PayeeDefinition:
 def _json_or_none(value: str | None):
     if value is None:
         return None
-
-
-def _bill_audit(conn: sqlite3.Connection, bill_id: str) -> list[dict[str, Any]]:
-    rows = conn.execute("SELECT event_id,event_type,created_at,payload_json FROM audit_log WHERE entity_id=? ORDER BY sequence", (bill_id,)).fetchall()
-    return [{"id": r["event_id"], "event": r["event_type"], "timestamp": r["created_at"], "details": json.loads(r["payload_json"])} for r in rows]
     try:
         return json.loads(value)
     except json.JSONDecodeError:
         return None
+
+
+def _validation_summary(value: str | None) -> list[dict[str, str]]:
+    result = _json_or_none(value)
+    if not isinstance(result, dict):
+        return []
+    reasons = result.get("reasons") or []
+    evidence = result.get("evidence") or []
+    summary = [{"label": f"Verified {row.get('field')} from labelled email evidence"} for row in evidence if isinstance(row, dict) and row.get("field")]
+    summary.extend({"label": f"Review required: {reason}"} for reason in reasons)
+    return summary
+
+
+def _bill_policy(conn: sqlite3.Connection, bill_id: str) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT payload_json FROM audit_log WHERE entity_type='bill' AND entity_id=? AND event_type='bill.workflow_created' ORDER BY sequence DESC LIMIT 1",
+        (bill_id,),
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        payload = json.loads(row["payload_json"])
+    except json.JSONDecodeError:
+        return {}
+    return {"policy_version": payload.get("policy_version"), "checks": payload.get("policy_checks", []), "reasons": payload.get("policy_reasons", [])}
+
+
+def _bill_audit(conn: sqlite3.Connection, bill_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute("SELECT event_id,event_type,created_at,payload_json FROM audit_log WHERE entity_id=? ORDER BY sequence", (bill_id,)).fetchall()
+    return [{"id": r["event_id"], "event": r["event_type"], "timestamp": r["created_at"], "time": r["created_at"], "details": json.dumps(json.loads(r["payload_json"]), ensure_ascii=False, sort_keys=True)} for r in rows]
 
 
 def _utc_now() -> str:

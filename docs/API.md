@@ -15,12 +15,16 @@ Except for the minimal health endpoint and OpenAPI documents, routes require `Au
 | GET | `/api/bills` | Yes | Paginated bills; optional `status` filter |
 | GET | `/api/bills/{bill_id}` | Yes | Bill, latest extraction/validation, evidence, raw email when archived, audit, approval ID |
 | GET | `/api/emails` | Yes | Paginated ingested items and parsed headers |
+| POST | `/api/inbox/ingest?filename=<name>.eml` | Yes | Accept raw `.eml` bytes; ingest, independently extract, validate, apply payee policy, and create a request only when eligible |
+| GET | `/api/dashboard` | Yes | Actual counts for bills needing attention, pending approvals, payments, unresolved reconciliation, and audit events |
 | GET | `/api/approvals` | Yes | Persisted approval status, payload hash, expiry, invalidation |
 | POST | `/api/approvals/{id}/approve` | Yes | Atomically consumes approval; does not execute payment |
 | POST | `/api/approvals/{id}/reject` | Yes | Invalidates pending approval and moves bill/item to review |
+| POST | `/api/approvals/{id}/execute` | Yes | Execute a consumed, revalidated approval in the loopback fake-money sandbox and verify by read-back |
 | GET | `/api/payments` | Yes | Persisted sandbox transactions |
 | GET | `/api/payments/reconciliation` | Yes | Prepared/unknown persisted records; does not probe provider |
 | GET | `/api/reminders` | Yes | Persisted local ICS reminder effects |
+| GET | `/api/calendar/status` | Yes | Actual local ICS state and explicit CalDAV availability |
 | GET | `/api/calendar/export.ics` | Yes | Authenticated merged ICS export |
 | POST | `/api/calendar/sync` | Yes | `501`: CalDAV is unavailable; local ICS fallback remains |
 | GET | `/api/payees` | Yes | Active trusted payees |
@@ -48,7 +52,9 @@ Invoke-RestMethod -Method Post `
   -Headers $headers -ContentType 'application/json' -Body '{}'
 ```
 
-The response includes `payment_executed: false`. Sandbox payment execution is a separate CLI action and requires a consumed approval.
+The response includes `payment_executed: false`. To execute through the dashboard, open Payments and use the local sandbox action for the consumed approval. The API revalidates the hash-bound approval before each attempt; repeated attempts use the same idempotency key. The CLI `cosigner payment-execute <approval-id>` remains available.
+
+The upload route accepts the raw RFC 5322 message bytes as the request body (not multipart form data), with the original filename in the query string. It uses only explicitly configured `LIVE_LLM` plus deterministic rules for the validator's independent agreement requirement. See [configuration](CONFIGURATION.md). The response includes candidates, evidence validation, policy checks and reasons, and an approval ID only when the policy outcome permits owner approval.
 
 ## Payee request body
 
@@ -69,4 +75,4 @@ Updates include the current `expected_version` for compare-and-set. Amounts in r
 
 ## Frontend integration
 
-The React app is in `../frontend/frontend`. Set `VITE_API_URL=http://127.0.0.1:8787` in its local `.env`. The app sends the owner token in the Bearer header. It consumes the routes listed above; empty arrays are real empty states. `501` responses mean the related integration has not been implemented.
+The dashboard is in `frontend/` and runs with Vite on `http://127.0.0.1:5173`. It sends the owner token in the Bearer header and defaults to the API at `http://127.0.0.1:8787`; use `?api=<API URL>` to point it elsewhere. Empty arrays are shown as empty states. `501` responses identify unavailable integrations such as CalDAV and worker orchestration.

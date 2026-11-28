@@ -4,7 +4,7 @@ from cosigner.approvals import ApprovalService
 from cosigner.audit import AuditLog
 from cosigner.auth import OwnerAuthenticator
 from cosigner.ledger import PayeeAccount, PayeeDefinition, TrustedPayeeLedger
-from cosigner.payments import PaymentExecutor, PaymentSandbox
+from cosigner.payments import PaymentExecutionError, PaymentExecutor, PaymentSandbox
 from cosigner.state.control import ControlConflict, ControlService
 from cosigner.state.database import connect, initialize
 
@@ -50,6 +50,10 @@ def test_local_payment_is_approval_gated_idempotent_and_readback_verified(paymen
     assert (row["state"], len(row["request_sha256"]), row["sandbox_payment_id"]) == ("SUCCEEDED", 64, first["payment_id"])
     assert audit.verify().valid
 
+    ControlService(conn, audit).request_halt("operator stop after completion")
+    assert PaymentExecutor(conn, audit, "http://127.0.0.1:1").execute(grant.approval_id) == first
+    assert conn.execute("SELECT count(*) FROM sandbox_payments").fetchone()[0] == 1
+
 
 def test_kill_switch_blocks_new_payment_effect(payment_env):
     conn, audit, path, grant = payment_env
@@ -63,3 +67,22 @@ def test_kill_switch_blocks_new_payment_effect(payment_env):
     assert halted.control_state.value == "HALTED"
     resumed = ControlService(conn, audit).resume("operator review completed")
     assert resumed.control_state.value == "RUNNING"
+
+
+def test_unknown_payment_outcome_retries_same_key_and_reconciles_by_readback(payment_env):
+    conn, audit, path, grant = payment_env
+    with PaymentSandbox(path, port=0) as unavailable:
+        unavailable_url = unavailable.base_url
+    with pytest.raises(PaymentExecutionError, match="UNKNOWN"):
+        PaymentExecutor(conn, audit, unavailable_url).execute(grant.approval_id)
+    transaction = conn.execute("SELECT state,idempotency_key FROM payment_transactions").fetchone()
+    assert transaction["state"] == "UNKNOWN"
+    assert transaction["idempotency_key"] == f"cosigner-payment-{grant.approval_id}"
+    assert audit.verify().valid
+
+    with PaymentSandbox(path, port=0) as sandbox:
+        reconciled = PaymentExecutor(conn, audit, sandbox.base_url).execute(grant.approval_id)
+    assert reconciled["state"] == "SUCCEEDED"
+    assert conn.execute("SELECT count(*) FROM sandbox_payments").fetchone()[0] == 1
+    assert conn.execute("SELECT state FROM payment_transactions").fetchone()[0] == "SUCCEEDED"
+    assert audit.verify().valid

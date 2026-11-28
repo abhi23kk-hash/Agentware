@@ -65,43 +65,48 @@ class StateStore:
         actor: str = "system",
         outbox: Mapping[str, Any] | None = None,
     ) -> TransitionResult:
+        with transaction(self.conn):
+            result = self.transition_item_in_transaction(
+                item_id, to_state, expected_state=expected_state, expected_version=expected_version,
+                reason=reason, actor=actor, outbox=outbox,
+            )
+        return result
+
+    def transition_item_in_transaction(
+        self, item_id: str, to_state: ItemState, *, expected_state: ItemState,
+        expected_version: int, reason: str, actor: str = "system",
+        outbox: Mapping[str, Any] | None = None,
+    ) -> TransitionResult:
+        """Apply a compare-and-set transition inside a caller-owned transaction."""
         if not reason.strip() or not actor.strip():
             raise ValueError("transition reason and actor are required")
-        with transaction(self.conn):
-            row = self.conn.execute("SELECT state,version FROM items WHERE id=?", (item_id,)).fetchone()
-            if row is None:
-                raise StateConflict("item does not exist")
-            current = ItemState(row["state"])
-            version = row["version"]
-            if current is not expected_state or version != expected_version:
-                raise StateConflict("item state or version changed")
-            if to_state not in ITEM_TRANSITIONS[current]:
-                raise StateConflict(f"item transition {current.value} -> {to_state.value} is not allowed")
-            now = _utc_now()
-            changed = self.conn.execute(
-                "UPDATE items SET state=?,version=version+1,updated_at=? WHERE id=? AND state=? AND version=?",
-                (to_state.value, now, item_id, current.value, version),
-            ).rowcount
-            if changed != 1:
-                raise StateConflict("item compare-and-set failed")
-            next_version = version + 1
-            self.conn.execute(
-                "INSERT INTO transitions(item_id,from_state,to_state,reason,created_at,item_version) VALUES(?,?,?,?,?,?)",
-                (item_id, current.value, to_state.value, reason, now, next_version),
-            )
-            outbox_id = self._enqueue_in_transaction(outbox, now) if outbox is not None else None
-            self.audit.append_in_transaction(
-                "item.state_changed", "item", item_id,
-                {
-                    "from_state": current.value,
-                    "to_state": to_state.value,
-                    "from_version": version,
-                    "to_version": next_version,
-                    "reason": reason,
-                    "actor": actor,
-                    "outbox_id": outbox_id,
-                },
-            )
+        row = self.conn.execute("SELECT state,version FROM items WHERE id=?", (item_id,)).fetchone()
+        if row is None:
+            raise StateConflict("item does not exist")
+        current = ItemState(row["state"])
+        version = row["version"]
+        if current is not expected_state or version != expected_version:
+            raise StateConflict("item state or version changed")
+        if to_state not in ITEM_TRANSITIONS[current]:
+            raise StateConflict(f"item transition {current.value} -> {to_state.value} is not allowed")
+        now = _utc_now()
+        changed = self.conn.execute(
+            "UPDATE items SET state=?,version=version+1,updated_at=? WHERE id=? AND state=? AND version=?",
+            (to_state.value, now, item_id, current.value, version),
+        ).rowcount
+        if changed != 1:
+            raise StateConflict("item compare-and-set failed")
+        next_version = version + 1
+        self.conn.execute(
+            "INSERT INTO transitions(item_id,from_state,to_state,reason,created_at,item_version) VALUES(?,?,?,?,?,?)",
+            (item_id, current.value, to_state.value, reason, now, next_version),
+        )
+        outbox_id = self._enqueue_in_transaction(outbox, now) if outbox is not None else None
+        self.audit.append_in_transaction(
+            "item.state_changed", "item", item_id,
+            {"from_state": current.value, "to_state": to_state.value, "from_version": version,
+             "to_version": next_version, "reason": reason, "actor": actor, "outbox_id": outbox_id},
+        )
         return TransitionResult(entity_id=item_id, state=to_state.value, version=next_version)
 
     def create_effect(
