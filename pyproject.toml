@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cosigner"
+version = "0.1.0"
+description = "Local-first life admin agent backend"
+requires-python = ">=3.13,<3.14"
+dependencies = ["pydantic>=2.8,<3", "httpx>=0.27,<1", "tzdata>=2024.1", "fastapi>=0.115,<1", "uvicorn>=0.30,<1", "dkimpy>=1.1.8,<2"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[project.scripts]
+cosigner = "cosigner.cli.main:main"
+cosigner-api = "cosigner.api.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
