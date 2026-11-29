@@ -63,6 +63,29 @@ class OwnerAuthenticator:
             )
         return OwnerCredential(AuthenticatedOwner(owner_id, display_name.strip() or "Owner"), token)
 
+    def rotate_owner_token(self) -> OwnerCredential:
+        """Replace the sole active owner's token and audit the change atomically."""
+        token = secrets.token_urlsafe(32)
+        encoded_hash = _hash_token(token)
+        with transaction(self.conn):
+            owners = self.conn.execute(
+                "SELECT id,display_name FROM approvers WHERE active=1"
+            ).fetchall()
+            if not owners:
+                raise OwnerTokenError("no active owner is available to rotate")
+            if len(owners) != 1:
+                raise OwnerTokenError("multiple active owners found; refusing token rotation")
+            owner = owners[0]
+            self.conn.execute(
+                "UPDATE approvers SET token_scrypt_hash=? WHERE id=? AND active=1",
+                (encoded_hash, owner["id"]),
+            )
+            self.audit.append_in_transaction(
+                "owner.token_rotated", "approver", owner["id"],
+                {"token_storage": "salted_scrypt"},
+            )
+        return OwnerCredential(AuthenticatedOwner(owner["id"], owner["display_name"]), token)
+
     def authenticate(self, token: str) -> AuthenticatedOwner:
         if not token:
             raise OwnerTokenError("owner token is required")

@@ -23,6 +23,7 @@ Except for the minimal health endpoint and OpenAPI documents, routes require `Au
 | POST | `/api/approvals/{id}/execute` | Yes | Execute a consumed, revalidated approval in the loopback fake-money sandbox and verify by read-back |
 | GET | `/api/payments` | Yes | Persisted sandbox transactions |
 | GET | `/api/payments/reconciliation` | Yes | Prepared/unknown persisted records; does not probe provider |
+| POST | `/api/payments/reconciliation/{approval_id}` | Yes | Read-only sandbox lookup and verification for an existing prepared/unknown payment; never creates a payment |
 | GET | `/api/reminders` | Yes | Persisted local ICS reminder effects |
 | GET | `/api/calendar/status` | Yes | Actual local ICS state and explicit CalDAV availability |
 | GET | `/api/calendar/export.ics` | Yes | Authenticated merged ICS export |

@@ -18,6 +18,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="cosigner")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("owner-init", help="create the first owner token; it is displayed once")
+    commands.add_parser("owner-rotate", help="rotate the active owner token; the new token is displayed once")
     create = commands.add_parser("approval-create", help="create a hash-bound approval request for a bill")
     create.add_argument("bill_id")
     create.add_argument("--expires-in-seconds", type=int, default=900)
@@ -44,6 +45,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "owner-init":
             credential = OwnerAuthenticator(conn, audit).create_initial_owner()
             print("Owner token (shown once; store it securely):")
+            print(credential.token)
+            return 0
+        if args.command == "owner-rotate":
+            confirmation = input("This replaces the active owner's token. Type ROTATE to continue: ")
+            if confirmation != "ROTATE":
+                parser.exit(2, "cosigner: owner token rotation cancelled\n")
+            credential = OwnerAuthenticator(conn, audit).rotate_owner_token()
+            print("New owner token (shown once; store it securely):")
             print(credential.token)
             return 0
         if args.command == "sandbox-serve":

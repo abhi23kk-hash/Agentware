@@ -1,0 +1,11 @@
+From: billing@northstar.example
+To: owner@example.test
+Subject: Invoice INV-2050
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Payee: Northstar Utilities
+Invoice Number: INV-2050
+Amount Due: INR 1,375.00
+Due Date: 21 Dec 2026
+Account Reference: 44-8831

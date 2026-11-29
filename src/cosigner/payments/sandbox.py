@@ -80,7 +80,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(400, {"error": "invalid_request"})
 
     def do_GET(self) -> None:  # noqa: N802
-        payment_id = urlparse(self.path).path.removeprefix("/payments/")
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/payments/by-idempotency-key/"):
+            key = parsed.path.removeprefix("/payments/by-idempotency-key/")
+            conn = self._db()
+            try:
+                row = conn.execute("SELECT * FROM sandbox_payments WHERE idempotency_key=?", (key,)).fetchone()
+                self._reply(200 if row else 404, dict(row) if row else {"error": "not_found"})
+            finally:
+                conn.close()
+            return
+        payment_id = parsed.path.removeprefix("/payments/")
         if not payment_id or "/" in payment_id:
             self._reply(404, {"error": "not_found"})
             return

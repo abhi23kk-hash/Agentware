@@ -125,6 +125,17 @@ class ApprovalService:
             consumed_at=row["consumed_at"], approver_id=row["approver_id"],
         )
 
+    def revalidate_for_reconciliation(self, approval_id: str, *, completed_bill: bool = False) -> ApprovalGrant:
+        """Validate an existing consumed grant for read-only recovery after expiry."""
+        row = self._approval_snapshot(approval_id)
+        self._validate_current(row, owner=None, now=datetime.now(timezone.utc), require_consumed=True,
+            allow_expired=True, expected_bill_status="COMPLETED" if completed_bill else "APPROVED")
+        return ApprovalGrant(
+            approval_id=approval_id, bill_id=row["bill_id"], payload_sha256=row["payload_sha256"],
+            ledger_version=row["ledger_version"], expires_at=row["expires_at"],
+            consumed_at=row["consumed_at"], approver_id=row["approver_id"],
+        )
+
     def _bill_snapshot(self, bill_id: str):
         return self.conn.execute(
             "SELECT b.*,p.canonical_name,p.version AS payee_version,p.active AS payee_active "
@@ -146,14 +157,15 @@ class ApprovalService:
             raise ApprovalError("approval does not exist")
         return row
 
-    def _validate_current(self, row, *, owner: AuthenticatedOwner | None, now: datetime, require_consumed: bool) -> None:
+    def _validate_current(self, row, *, owner: AuthenticatedOwner | None, now: datetime, require_consumed: bool,
+                          allow_expired: bool = False, expected_bill_status: str | None = None) -> None:
         if row["invalidated_at"] is not None:
             raise ApprovalError(f"approval was invalidated: {row['invalidation_reason'] or 'underlying data changed'}")
         if row["consumed_at"] is not None and not require_consumed:
             raise ApprovalError("approval has already been consumed")
         if require_consumed and row["consumed_at"] is None:
             raise ApprovalError("approval has not been explicitly consumed by the owner")
-        if _parse_utc(row["expires_at"]) <= now:
+        if not allow_expired and _parse_utc(row["expires_at"]) <= now:
             raise ApprovalError("approval has expired")
         if not row["approver_active"]:
             raise ApprovalError("approval owner is inactive")
@@ -161,7 +173,8 @@ class ApprovalService:
             raise ApprovalError("approval is assigned to another or inactive owner")
         if not row["payee_active"] or row["payee_version"] != row["ledger_version"] or row["bill_ledger_version"] != row["ledger_version"]:
             raise ApprovalError("trusted payee ledger version changed")
-        if row["bill_status"] != ("APPROVED" if require_consumed else "APPROVAL_REQUIRED"):
+        expected_status = expected_bill_status or ("APPROVED" if require_consumed else "APPROVAL_REQUIRED")
+        if row["bill_status"] != expected_status:
             raise ApprovalError("bill state changed since approval was requested")
         current_hash = hashlib.sha256(_canonical_json(_approval_payload(row))).hexdigest()
         if not hmac_compare(current_hash, row["payload_sha256"]):

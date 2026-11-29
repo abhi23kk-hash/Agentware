@@ -164,41 +164,50 @@ class StateStore:
         outbox: Mapping[str, Any] | None = None,
         audit_details: Mapping[str, Any] | None = None,
     ) -> TransitionResult:
+        with transaction(self.conn):
+            result = self.transition_effect_in_transaction(
+                effect_id, to_state, expected_state=expected_state, expected_version=expected_version,
+                reason=reason, actor=actor, outbox=outbox, audit_details=audit_details,
+            )
+        return result
+
+    def transition_effect_in_transaction(
+        self, effect_id: str, to_state: EffectState, *, expected_state: EffectState,
+        expected_version: int, reason: str, actor: str = "system",
+        outbox: Mapping[str, Any] | None = None, audit_details: Mapping[str, Any] | None = None,
+    ) -> TransitionResult:
+        """Apply a compare-and-set effect transition inside a caller-owned transaction."""
         if not reason.strip() or not actor.strip():
             raise ValueError("transition reason and actor are required")
-        with transaction(self.conn):
-            row = self.conn.execute("SELECT state,version FROM effects WHERE id=?", (effect_id,)).fetchone()
-            if row is None:
-                raise StateConflict("effect does not exist")
-            current = EffectState(row["state"])
-            version = row["version"]
-            if current is not expected_state or version != expected_version:
-                raise StateConflict("effect state or version changed")
-            if to_state not in EFFECT_TRANSITIONS[current]:
-                raise StateConflict(f"effect transition {current.value} -> {to_state.value} is not allowed")
-            now = _utc_now()
-            changed = self.conn.execute(
-                "UPDATE effects SET state=?,version=version+1,updated_at=? WHERE id=? AND state=? AND version=?",
-                (to_state.value, now, effect_id, current.value, version),
-            ).rowcount
-            if changed != 1:
-                raise StateConflict("effect compare-and-set failed")
-            next_version = version + 1
-            self.conn.execute(
-                "INSERT INTO effect_transitions(effect_id,from_state,to_state,effect_version,reason,created_at) VALUES(?,?,?,?,?,?)",
-                (effect_id, current.value, to_state.value, next_version, reason, now),
-            )
-            outbox_id = self._enqueue_in_transaction(outbox, now) if outbox is not None else None
-            audit_payload = {
-                "from_state": current.value, "to_state": to_state.value, "from_version": version,
-                "to_version": next_version, "reason": reason, "actor": actor, "outbox_id": outbox_id,
-            }
-            if audit_details:
-                audit_payload["details"] = dict(audit_details)
-            self.audit.append_in_transaction(
-                "effect.state_changed", "effect", effect_id,
-                audit_payload,
-            )
+        row = self.conn.execute("SELECT state,version FROM effects WHERE id=?", (effect_id,)).fetchone()
+        if row is None:
+            raise StateConflict("effect does not exist")
+        current = EffectState(row["state"])
+        version = row["version"]
+        if current is not expected_state or version != expected_version:
+            raise StateConflict("effect state or version changed")
+        if to_state not in EFFECT_TRANSITIONS[current]:
+            raise StateConflict(f"effect transition {current.value} -> {to_state.value} is not allowed")
+        now = _utc_now()
+        changed = self.conn.execute(
+            "UPDATE effects SET state=?,version=version+1,updated_at=? WHERE id=? AND state=? AND version=?",
+            (to_state.value, now, effect_id, current.value, version),
+        ).rowcount
+        if changed != 1:
+            raise StateConflict("effect compare-and-set failed")
+        next_version = version + 1
+        self.conn.execute(
+            "INSERT INTO effect_transitions(effect_id,from_state,to_state,effect_version,reason,created_at) VALUES(?,?,?,?,?,?)",
+            (effect_id, current.value, to_state.value, next_version, reason, now),
+        )
+        outbox_id = self._enqueue_in_transaction(outbox, now) if outbox is not None else None
+        audit_payload = {
+            "from_state": current.value, "to_state": to_state.value, "from_version": version,
+            "to_version": next_version, "reason": reason, "actor": actor, "outbox_id": outbox_id,
+        }
+        if audit_details:
+            audit_payload["details"] = dict(audit_details)
+        self.audit.append_in_transaction("effect.state_changed", "effect", effect_id, audit_payload)
         return TransitionResult(entity_id=effect_id, state=to_state.value, version=next_version)
 
     def _enqueue_in_transaction(self, message: Mapping[str, Any], now: str) -> str:

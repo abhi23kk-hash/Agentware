@@ -341,6 +341,14 @@ def create_app(
         verified = conn.execute("SELECT max(updated_at) FROM payment_transactions WHERE state='SUCCEEDED'").fetchone()[0]
         return {**paginated([{**dict(r), "id": r["effect_id"]} for r in rows], total, limit, offset), "source": "sqlite_pending_reconciliation", "sandbox_probe_performed": False, "unreconciled": total, "last_verified": verified}
 
+    @application.post("/api/payments/reconciliation/{approval_id}", tags=["payments"])
+    async def reconcile_payment(approval_id: str, current_owner: Owner, conn: Conn, audit: Audit):
+        try:
+            result = PaymentExecutor(conn, audit, os.environ.get("COSIGNER_SANDBOX_URL", "http://127.0.0.1:8788")).reconcile(approval_id)
+        except (PaymentExecutionError, ApprovalError, StateConflict, ControlConflict, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"approval_id": approval_id, **result, "sandbox_probe_performed": True}
+
     @application.get("/api/reminders", tags=["calendar"])
     async def reminders(current_owner: Owner, conn: Conn, limit: int = Query(100, ge=1, le=200), offset: int = Query(0, ge=0)):
         rows = conn.execute("SELECT id,item_id,request_json,state,created_at FROM effects WHERE kind='calendar_reminder' ORDER BY created_at DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()

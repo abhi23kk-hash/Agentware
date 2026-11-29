@@ -62,6 +62,38 @@ def test_independent_extractors_must_agree_on_critical_fields():
     assert result.bill is None
 
 
+def test_amount_formatting_equivalence_requires_exact_evidence_for_both_candidates():
+    raw = VALID_EMAIL + "Amount Due: 1250.00\r\n"
+    rules = extracted_fields(raw).model_copy(update={"amount_candidates": ["INR 1,250.00"]})
+    llm = rules.model_copy(update={"amount_candidates": ["1250.00"]})
+    claims = (
+        ExtractorClaim(extractor="rules", mode=ExtractionMode.RULES_ONLY, fields=rules),
+        ExtractorClaim(extractor="live_llm", mode=ExtractionMode.LIVE_LLM, fields=llm),
+    )
+
+    result = EvidenceValidator().validate(raw, claims)
+
+    assert result.state is ItemState.EXTRACTED
+    assert result.bill is not None and result.bill.amount.minor_units == 125_000
+    amount_evidence = [item for item in result.evidence if item.field == "amount"]
+    assert {item.exact_text for item in amount_evidence} == {"INR 1,250.00", "1250.00"}
+    assert all(raw[item.start:item.end] == item.exact_text for item in amount_evidence)
+
+
+def test_amount_formatting_does_not_hide_a_genuine_numeric_conflict():
+    rules = extracted_fields(VALID_EMAIL)
+    llm = rules.model_copy(update={"amount_candidates": ["1251.00"]})
+    claims = (
+        ExtractorClaim(extractor="rules", mode=ExtractionMode.RULES_ONLY, fields=rules),
+        ExtractorClaim(extractor="live_llm", mode=ExtractionMode.LIVE_LLM, fields=llm),
+    )
+
+    result = EvidenceValidator().validate(VALID_EMAIL, claims)
+
+    assert result.state is ItemState.REVIEW_REQUIRED
+    assert "extractor_disagreement:amount" in result.reasons
+
+
 def test_multiple_candidates_are_a_conflict_even_when_both_extractors_agree():
     fields = extracted_fields(VALID_EMAIL).model_copy(update={"amount_candidates": ["INR 1,250.00", "INR 1,300.00"]})
 

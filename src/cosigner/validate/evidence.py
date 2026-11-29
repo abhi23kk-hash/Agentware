@@ -165,10 +165,19 @@ class EvidenceValidator:
                 values_for_claims.append(raw_candidates)
                 if len(raw_candidates) > 1:
                     reasons.append(f"conflicting_candidates:{field_name}:{claim_id}")
-            if values_for_claims[0] != values_for_claims[1]:
+            equivalent_amounts = False
+            if field_name == "amount" and all(len(candidates) == 1 for candidates in values_for_claims):
+                currencies = [tuple(dict.fromkeys(getattr(claim_by_id.get(cid).fields, "currency_candidates")))
+                              if claim_by_id.get(cid) else () for cid in ("rules", "live_llm")]
+                if len(currencies[0]) == len(currencies[1]) == 1 and currencies[0] == currencies[1]:
+                    try:
+                        equivalent_amounts = _parse_amount(values_for_claims[0][0], currencies[0][0]) == _parse_amount(values_for_claims[1][0], currencies[1][0])
+                    except ValueError:
+                        pass
+            if values_for_claims[0] != values_for_claims[1] and not equivalent_amounts:
                 if values_for_claims[0] or values_for_claims[1]:
                     reasons.append(f"extractor_disagreement:{field_name}")
-            chosen = values_for_claims[0][0] if len(values_for_claims[0]) == 1 and values_for_claims[0] == values_for_claims[1] else None
+            chosen = values_for_claims[0][0] if len(values_for_claims[0]) == 1 and (values_for_claims[0] == values_for_claims[1] or equivalent_amounts) else None
             candidate_by_field[field_name] = chosen
             if chosen is None:
                 values[field_name] = None
@@ -199,6 +208,18 @@ class EvidenceValidator:
                     source_sha256=source_hash,
                     extractor_ids=("rules", "live_llm"),
                 ))
+            if field_name == "amount" and equivalent_amounts and values_for_claims[1][0] != chosen:
+                other_candidate = values_for_claims[1][0]
+                for segment, value_start, label_start, label_end in self._find_evidence(field_name, other_candidate, segments):
+                    suspicious = _suspicious_unicode(segment.text[label_start:value_start + len(other_candidate)])
+                    reasons.extend(f"suspicious_unicode:{field_name}:{reason}" for reason in suspicious)
+                    absolute_start = segment.start + value_start
+                    evidence.append(EvidenceReference(
+                        field=field_name, segment=segment.name, start=absolute_start,
+                        end=absolute_start + len(other_candidate), label_start=segment.start + label_start,
+                        label_end=segment.start + label_end, exact_text=other_candidate,
+                        source_sha256=source_hash, extractor_ids=("rules", "live_llm"),
+                    ))
 
         parsed_amount: CurrencyAmount | None = None
         if values.get("amount") is not None and values.get("currency") is not None:
@@ -362,6 +383,9 @@ def _parse_amount(amount_text: str, currency_text: str) -> CurrencyAmount:
     prefix = match.group("prefix")
     if prefix and _CURRENCY.get(prefix.upper()) != currency:
         raise ValueError("amount prefix and currency candidate disagree")
+    number = match.group("number")
+    if "," in number and not re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", number):
+        raise ValueError("amount has ambiguous separators")
     try:
         value = Decimal(match.group("number").replace(",", ""))
     except InvalidOperation as exc:
