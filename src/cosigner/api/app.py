@@ -28,7 +28,7 @@ from cosigner.payments import PaymentExecutionError, PaymentExecutor
 from cosigner.state.control import ControlConflict, ControlService
 from cosigner.state.database import default_home, default_database_path, open_verified_database, transaction
 from cosigner.state.machine import StateConflict, StateStore
-from cosigner.workflow import WorkflowError, ingest_and_process
+from cosigner.workflow import WorkflowError, ingest_and_process, reevaluate_invoice
 
 
 class PayeeInput(BaseModel):
@@ -255,6 +255,18 @@ def create_app(
             raise HTTPException(503 if "not configured" in message else 409, message) from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    @application.post("/api/bills/{bill_id}/reevaluate", tags=["bills"])
+    async def reevaluate_bill(bill_id: str, current_owner: Owner,
+                              credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+                              conn: Conn, audit: Audit):
+        if credentials is None or credentials.scheme.lower() != "bearer":
+            raise HTTPException(401, "owner bearer token is required", headers={"WWW-Authenticate": "Bearer"})
+        try:
+            return reevaluate_invoice(conn, audit, bill_id, credentials.credentials)
+        except WorkflowError as exc:
+            message = str(exc)
+            raise HTTPException(404 if message == "bill not found" else 409, message) from exc
 
     @application.get("/api/approvals", tags=["approvals"])
     async def approvals(current_owner: Owner, conn: Conn, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
